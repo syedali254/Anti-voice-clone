@@ -26,7 +26,7 @@ def main():
     res = protect_audio(
         input_path=sample_wav,
         out_dir=DEMO_DIR,
-        preset="Balanced (Recommended, 24 dB SNR)",
+        preset="Balanced (Recommended, 26 dB SNR)",
     )
     print(f"Done in {res.elapsed_sec:.1f}s | Opposite Decoy Anchor Selected: {res.decoy_name}")
     print(f"SNR  -> VoiceShield: {res.snr_protected_db:.2f} dB | Random Noise: {res.snr_random_db:.2f} dB (EXACT MATCH)")

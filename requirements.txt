@@ -7,6 +7,7 @@ librosa
 speechbrain
 huggingface_hub
 transformers
+coqui-tts[codec]==0.28.0
 pystoi
 edge-tts
 pyttsx3
@@ -19,5 +20,5 @@ inflect
 cn2an
 jieba
 langid
-# Install OpenVoice without PyAV/Whisper video dependencies:
+# Install OpenVoice (optional fast mode) without PyAV/Whisper video dependencies:
 # pip install --no-deps git+https://github.com/myshell-ai/OpenVoice.git
