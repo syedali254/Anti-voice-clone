@@ -1,0 +1,12 @@
+# Virtual environment & caches
+.venv/
+__pycache__/
+*.py[cod]
+
+# Model weights & generated audio runs (>100MB — auto-downloaded on first run)
+checkpoints/
+anchors/
+ui_runs/
+demo_outputs/
+*.mp3
+*.sapi.wav

@@ -1,0 +1,23 @@
+torch>=2.5.0
+torchaudio>=2.5.0
+numpy<2.0
+scipy
+soundfile
+librosa
+speechbrain
+huggingface_hub
+transformers
+pystoi
+edge-tts
+pyttsx3
+matplotlib
+gradio>=5.0.0
+eng_to_ipa
+pypinyin
+unidecode
+inflect
+cn2an
+jieba
+langid
+# Install OpenVoice without PyAV/Whisper video dependencies:
+# pip install --no-deps git+https://github.com/myshell-ai/OpenVoice.git
