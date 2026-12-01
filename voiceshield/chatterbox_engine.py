@@ -83,9 +83,14 @@ class ChatterboxEngine:
             mel = F.pad(mel, (0, 0, 0, win - mel.shape[1]))
         partials = mel.unfold(1, win, step).permute(0, 1, 3, 2).reshape(-1, win, hp.num_mels)
 
-        # Disable cuDNN RNN kernel during backward so eval-mode LSTM autograd succeeds on CUDA
-        with torch.backends.cudnn.flags(enabled=False):
+        # Use train() on VoiceEncoder during forward so CUDA cuDNN fast LSTM backward works
+        # (VoiceEncoder contains ONLY nn.LSTM(dropout=0) + nn.Linear — zero BatchNorm/Dropout!)
+        was_training = self.tts.ve.training
+        self.tts.ve.train()
+        try:
             p_embs = self.tts.ve.forward(partials.float())  # [N_partials, 256]
+        finally:
+            self.tts.ve.train(was_training)
         mean_emb = p_embs.mean(dim=0, keepdim=True)
         return F.normalize(mean_emb, p=2, dim=-1)
 

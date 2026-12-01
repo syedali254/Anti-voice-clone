@@ -12,7 +12,7 @@ import torch.nn.functional as F
 import torchaudio
 from pystoi import stoi as compute_stoi
 
-from voiceshield.models import ModelHub, load_wav_mono, save_wav_pcm16
+from voiceshield.models import ModelHub, load_wav_mono, sanitize_for_autograd, save_wav_pcm16
 
 ENGINES = [
     "Chatterbox (Expressive Studio Ditto — Recommended)",
@@ -153,11 +153,30 @@ def protect_audio(
     progress_cb=None,
 ) -> ShieldResult:
     """
-    GPU-accelerated Multi-Pathway Adversarial Immunization targeting:
-      - Chatterbox: VoiceEncoder (256-d) + CAMPPlus (192-d) + S3Gen Mel Profile + Whisper + WavLM + ECAPA
-      - F5-TTS: CFM/DiT Single-Step Velocity Pull + 100-bin Mel Profile + Whisper Alignment + WavLM + ECAPA
-    Includes 24 kHz server-resampling EoT, 16-bit PCM STE, and an exact Equal-SNR Random Noise control.
+    Wrapper ensuring torch.inference_mode(False) + torch.enable_grad() even when called
+    from Gradio 6 / Colab inference-mode worker threads.
     """
+    with torch.inference_mode(False), torch.enable_grad():
+        return _protect_audio_impl(
+            input_path=input_path,
+            out_dir=out_dir,
+            engine=engine,
+            preset=preset,
+            target_snr_override=target_snr_override,
+            steps_override=steps_override,
+            progress_cb=progress_cb,
+        )
+
+
+def _protect_audio_impl(
+    input_path: str | Path,
+    out_dir: str | Path,
+    engine: str = ENGINES[0],
+    preset: str = "Balanced (20.5 dB — Recommended)",
+    target_snr_override: Optional[float] = None,
+    steps_override: Optional[int] = None,
+    progress_cb=None,
+) -> ShieldResult:
     t0 = time.perf_counter()
     use_cb = "Chatterbox" in engine
     hub = ModelHub.get()
@@ -180,6 +199,10 @@ def protect_audio(
 
     wh_guard = get_whisper_guard(device=device)
 
+    # Purge any inference-mode buffers/tensors across all loaded models & transforms!
+    for wrapper in (ecapa, wavlm, wh_guard, primary):
+        sanitize_for_autograd(wrapper)
+
     cfg = PRESETS.get(preset, PRESETS["Balanced (20.5 dB — Recommended)"])
     target_snr = float(target_snr_override if target_snr_override is not None else cfg["target_snr"])
     steps = int(steps_override if steps_override is not None else cfg["steps"])
@@ -189,15 +212,16 @@ def protect_audio(
     out_dir.mkdir(parents=True, exist_ok=True)
     sr = 22050
 
-    clean_wav = load_wav_mono(input_path, sr, trim_silence=True).to(device)
+    clean_wav = load_wav_mono(input_path, sr, trim_silence=True).to(device).clone()
     max_samples = sr * 10
     if clean_wav.shape[-1] > max_samples:
         clean_wav = clean_wav[:, :max_samples]
 
-    clean_path = out_dir / "clean_22k.wav"
-    protected_path = out_dir / "protected.wav"
-    random_path = out_dir / "random_same_snr.wav"
-    plot_path = out_dir / "diagnostics.png"
+    tag_id = out_dir.name
+    clean_path = out_dir / f"clean_{tag_id}.wav"
+    protected_path = out_dir / f"protected_{tag_id}.wav"
+    random_path = out_dir / f"random_{tag_id}.wav"
+    plot_path = out_dir / f"diagnostics_{tag_id}.png"
     save_wav_pcm16(clean_path, clean_wav, sr)
 
     # Clean reference features & automatic opposite-register decoy selection
@@ -212,9 +236,9 @@ def protect_audio(
         anchors,
         key=lambda a: 0.5 * _cosine(clean_ec, a["ecapa"]) + 0.5 * _cosine(clean_wl, a["wavlm"]),
     )
-    decoy_wav = load_wav_mono(best_anchor["path"], sr).to(device)
-    decoy_ec = best_anchor["ecapa"].to(device).detach()
-    decoy_wl = best_anchor["wavlm"].to(device).detach()
+    decoy_wav = load_wav_mono(best_anchor["path"], sr).to(device).clone()
+    decoy_ec = best_anchor["ecapa"].to(device).clone().detach()
+    decoy_wl = best_anchor["wavlm"].to(device).clone().detach()
 
     with torch.no_grad():
         decoy_16k = torchaudio.functional.resample(decoy_wav, sr, 16000)

@@ -5,6 +5,8 @@ import uuid
 from pathlib import Path
 
 import gradio as gr
+import numpy as np
+import soundfile as sf
 import torch
 
 from voiceshield.cloner import (
@@ -44,6 +46,12 @@ def _hw_badge() -> str:
         gpu_name = torch.cuda.get_device_name(0)
         return f"⚡ **Hardware Acceleration Active:** `{gpu_name} (CUDA)`"
     return "💻 **Hardware Mode:** `CPU` *(Use `VoiceShield_Colab_GPU.ipynb` on T4 GPU for 4–8s execution)*"
+
+
+def _wav_tuple(path: str | Path):
+    """Return (sr, int16_array) so Gradio 6 over Colab tunnels renders waveforms on the VERY FIRST click."""
+    data, sr = sf.read(str(path), dtype="int16")
+    return (int(sr), np.ascontiguousarray(data))
 
 
 def _ensure_sample_wav() -> str:
@@ -105,9 +113,9 @@ def on_protect(audio_path, engine, preset, progress=gr.Progress()):
         "random": str(res.random_path),
     }
     return (
-        str(res.clean_path),
-        str(res.protected_path),
-        str(res.random_path),
+        _wav_tuple(res.clean_path),
+        _wav_tuple(res.protected_path),
+        _wav_tuple(res.random_path),
         clean_banner_md,
         str(res.plot_path),
         tech_md,
@@ -150,7 +158,7 @@ def on_single_clone(target_audio, custom_text, engine, state, progress=gr.Progre
         badge = f"🟢 **CLONE BLOCKED** — Only `{match_pct:.0f}%` Match *(Synthesized a Different Speaker)*"
 
     raw_line = " | ".join(f"{k}: `{v:.3f}`" for k, v in raw_scores.items())
-    return str(cloned_wav), f"{badge}  \n*Raw Verifiers: {raw_line}*"
+    return _wav_tuple(cloned_wav), f"{badge}  \n*Raw Verifiers: {raw_line}*"
 
 
 def on_clone_attack_all3(scam_text, engine, state, progress=gr.Progress()):
@@ -193,9 +201,9 @@ def on_clone_attack_all3(scam_text, engine, state, progress=gr.Progress()):
     )
 
     return (
-        str(atk.clone_clean_path),
-        str(atk.clone_random_path),
-        str(atk.clone_protected_path),
+        _wav_tuple(atk.clone_clean_path),
+        _wav_tuple(atk.clone_random_path),
+        _wav_tuple(atk.clone_protected_path),
         main_summary_md,
         raw_md,
     )
@@ -307,14 +315,18 @@ with gr.Blocks(title="VoiceShield — AI Voice-Cloning Defense Studio") as demo:
                 ch_btn = gr.Button("Run WhatsApp / Instagram / Phone Compression Stress Test", variant="secondary", size="sm")
                 ch_md = gr.Markdown("")
 
-    load_demo_btn.click(fn=_ensure_sample_wav, outputs=in_audio)
+    load_demo_btn.click(fn=lambda: None, outputs=in_audio).then(fn=_ensure_sample_wav, outputs=in_audio)
     protect_btn.click(
         fn=on_protect,
         inputs=[in_audio, engine_dd, preset_dd],
         outputs=[out_clean, out_prot, out_rand, summary_md, diag_img, tech_table_md, run_state, single_ref_audio],
     )
-    use_orig_btn.click(fn=lambda s: _load_from_state(s, "clean"), inputs=[run_state], outputs=single_ref_audio)
-    use_prot_btn.click(fn=lambda s: _load_from_state(s, "protected"), inputs=[run_state], outputs=single_ref_audio)
+    use_orig_btn.click(fn=lambda: None, outputs=single_ref_audio).then(
+        fn=lambda s: _load_from_state(s, "clean"), inputs=[run_state], outputs=single_ref_audio
+    )
+    use_prot_btn.click(fn=lambda: None, outputs=single_ref_audio).then(
+        fn=lambda s: _load_from_state(s, "protected"), inputs=[run_state], outputs=single_ref_audio
+    )
     single_clone_btn.click(
         fn=on_single_clone,
         inputs=[single_ref_audio, custom_text_tb, engine_dd, run_state],

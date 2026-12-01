@@ -23,6 +23,40 @@ def default_device() -> str:
     return "cuda" if torch.cuda.is_available() else "cpu"
 
 
+def sanitize_for_autograd(obj, _seen: Optional[set] = None) -> None:
+    """
+    Recursively clone any parameters, buffers, or tensor attributes created inside torch.inference_mode()
+    across arbitrarily nested Python wrappers and nn.Modules so autograd never crashes.
+    """
+    if obj is None:
+        return
+    if _seen is None:
+        _seen = set()
+    oid = id(obj)
+    if oid in _seen:
+        return
+    _seen.add(oid)
+
+    with torch.inference_mode(False):
+        if isinstance(obj, torch.nn.Module):
+            for m in obj.modules():
+                _seen.add(id(m))
+                for k, p in list(m._parameters.items()):
+                    if p is not None and p.is_inference():
+                        m._parameters[k] = torch.nn.Parameter(p.clone(), requires_grad=False)
+                for k, b in list(m._buffers.items()):
+                    if b is not None and b.is_inference():
+                        m._buffers[k] = b.clone()
+        if hasattr(obj, "__dict__"):
+            for k, v in list(obj.__dict__.items()):
+                if k.startswith("__"):
+                    continue
+                if torch.is_tensor(v) and v.is_inference():
+                    setattr(obj, k, v.clone())
+                elif isinstance(v, torch.nn.Module) or hasattr(v, "__dict__"):
+                    sanitize_for_autograd(v, _seen)
+
+
 def spectrogram_torch_diff(
     y: torch.Tensor,
     n_fft: int,

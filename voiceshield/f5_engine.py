@@ -39,11 +39,25 @@ class F5TTSEngine:
         self.sr = 22050
         self.f5_sr = 24000
 
-        self.api = F5TTS(model="F5TTS_v1_Base", device=self.device)
-        self.cfm = self.api.ema_model
+        with torch.inference_mode(False):
+            self.api = F5TTS(model="F5TTS_v1_Base", device=self.device)
+            self.cfm = self.api.ema_model
+            self._sanitize_inference_tensors(self.cfm)
         self.cfm.eval()
         for p in self.cfm.parameters():
             p.requires_grad_(False)
+
+    @staticmethod
+    def _sanitize_inference_tensors(module: torch.nn.Module) -> None:
+        """Clone any parameters or buffers created inside torch.inference_mode() so autograd never crashes."""
+        with torch.inference_mode(False):
+            for m in module.modules():
+                for k, p in list(m._parameters.items()):
+                    if p is not None and p.is_inference():
+                        m._parameters[k] = torch.nn.Parameter(p.clone(), requires_grad=False)
+                for k, b in list(m._buffers.items()):
+                    if b is not None and b.is_inference():
+                        m._buffers[k] = b.clone()
 
     def mel_cond_diff(self, wav_22k: torch.Tensor, target_frames: Optional[int] = None) -> torch.Tensor:
         """Differentiable F5-TTS 100-bin Mel conditioning tensor [1, N_frames, 100]."""
@@ -160,6 +174,8 @@ class F5TTSEngine:
             cfg_strength=2.0,
             speed=1.0,
         )
+        # F5-TTS infer() runs inside inference_mode and may mutate mel_spec buffers; sanitize afterward!
+        self._sanitize_inference_tensors(self.cfm)
         return out_wav_path
 
 
