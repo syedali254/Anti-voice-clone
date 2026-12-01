@@ -2,12 +2,13 @@ import subprocess
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict
+from typing import Dict, Tuple
 
+import numpy as np
 import torch.nn.functional as F
 
-from voiceshield.models import ModelHub, align_base_pitch_to_ref, synthesize_tts_wav
-from voiceshield.shield import ENGINES
+from voiceshield.models import ModelHub
+from voiceshield.shield import ENGINES, cosine_to_match_pct
 
 
 @dataclass
@@ -16,6 +17,9 @@ class CloneAttackResult:
     clone_clean_path: Path
     clone_random_path: Path
     clone_protected_path: Path
+    clean_match_pct: float
+    random_match_pct: float
+    protected_match_pct: float
     scores: Dict[str, Dict[str, float]]
     verdict: str
     elapsed_sec: float
@@ -25,38 +29,48 @@ def _cos(a, b) -> float:
     return float(F.cosine_similarity(a.reshape(1, -1), b.reshape(1, -1)).item())
 
 
+def _get_active_cloner(engine: str):
+    hub = ModelHub.get()
+    from voiceshield.chatterbox_engine import get_chatterbox, unload_chatterbox
+    from voiceshield.f5_engine import get_f5tts, unload_f5tts
+
+    if "Chatterbox" in engine:
+        unload_f5tts()
+        return get_chatterbox(device=hub.device), "Chatterbox Speaker"
+    unload_chatterbox()
+    return get_f5tts(device=hub.device), "F5-TTS Timbre"
+
+
 def clone_single_voice(
     ref_wav_path: str | Path,
     text: str,
     out_wav_path: str | Path,
     engine: str = ENGINES[0],
-    base_voice: str = "en-IN-PrabhatNeural",
-    auto_pitch: bool = True,
-    language: str = "en",
 ) -> Path:
-    """Clone a single reference voice speaking arbitrary text using XTTS-v2 (Ditto) or OpenVoice V2 (Fast)."""
+    """Clone a single reference voice speaking arbitrary text with Chatterbox or F5-TTS."""
     out_wav_path = Path(out_wav_path)
     out_wav_path.parent.mkdir(parents=True, exist_ok=True)
+    cloner, _ = _get_active_cloner(engine)
+    return cloner.clone_from_file(ref_wav_path, text, out_wav_path)
 
-    if "XTTS" in engine:
-        from voiceshield.xtts_engine import get_xtts
 
-        return get_xtts().clone_from_file(ref_wav_path, text, out_wav_path, language=language)
-
+def grade_clone_against_victim(
+    victim_clean_path: str | Path,
+    cloned_wav_path: str | Path,
+    engine: str = ENGINES[0],
+) -> Tuple[float, Dict[str, float]]:
+    """Return (calibrated Identity Match %, raw per-model cosine dictionary)."""
     hub = ModelHub.get()
-    ov = hub.openvoice
-    raw_base = out_wav_path.with_name(out_wav_path.stem + "_base.wav")
-    synthesize_tts_wav(text, raw_base, voice=base_voice, sr=ov.sr)
+    cloner, prim_name = _get_active_cloner(engine)
 
-    if auto_pitch:
-        pitched_base = out_wav_path.with_name(out_wav_path.stem + "_base_f0.wav")
-        src_wav = align_base_pitch_to_ref(raw_base, ref_wav_path, pitched_base, sr=ov.sr)
-    else:
-        src_wav = raw_base
+    pr_sim = _cos(cloner.embed_file(victim_clean_path), cloner.embed_file(cloned_wav_path))
+    ec_sim = _cos(hub.ecapa.embed_file(victim_clean_path), hub.ecapa.embed_file(cloned_wav_path))
+    wl_sim = _cos(hub.wavlm.embed_file(victim_clean_path), hub.wavlm.embed_file(cloned_wav_path))
 
-    src_se = ov.extract_raw_se(src_wav)
-    tgt_se = ov.extract_raw_se(ref_wav_path)
-    return ov.convert(src_wav, src_se, tgt_se, out_wav_path, tau=0.12)
+    # Weighted identity score across independent speaker verification architectures
+    weighted = 0.40 * wl_sim + 0.35 * ec_sim + 0.25 * pr_sim
+    pct = cosine_to_match_pct(weighted, floor=0.18, ceil=0.76)
+    return pct, {prim_name: pr_sim, "ECAPA-TDNN": ec_sim, "Microsoft WavLM-SV": wl_sim}
 
 
 def run_cloning_attack(
@@ -66,90 +80,71 @@ def run_cloning_attack(
     scam_text: str,
     out_dir: str | Path,
     engine: str = ENGINES[0],
-    base_voice: str = "en-IN-PrabhatNeural",
-    auto_pitch: bool = True,
-    language: str = "en",
 ) -> CloneAttackResult:
     """
-    Live Red-Team Zero-Shot Voice Cloning Simulation using official XTTS-v2 (default) or OpenVoice V2:
-    Synthesizes the attacker's sentence from Clean, Equal-SNR Random Noise, and VoiceShield Protected
-    recordings, then grades all three against the victim's real voice across 3 independent verifiers.
+    Synthesize target sentence from Original, Equal-SNR Random Noise, and VoiceShield Protected
+    using Chatterbox or F5-TTS, and compute calibrated Speaker Identity Match (%) + raw metrics.
     """
     t0 = time.perf_counter()
-    use_xtts = "XTTS" in engine
     hub = ModelHub.get()
     ecapa = hub.ecapa
     wavlm = hub.wavlm
+    cloner, prim_label = _get_active_cloner(engine)
+
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    if use_xtts:
-        from voiceshield.xtts_engine import get_xtts
+    clone_clean = cloner.clone_from_file(clean_ref_path, scam_text, out_dir / "clone_from_clean.wav")
+    clone_rand = cloner.clone_from_file(random_ref_path, scam_text, out_dir / "clone_from_random.wav")
+    clone_prot = cloner.clone_from_file(protected_ref_path, scam_text, out_dir / "clone_from_protected.wav")
 
-        primary = get_xtts()
-        primary_label = "XTTS-v2 Speaker"
-        clone_clean = primary.clone_from_file(clean_ref_path, scam_text, out_dir / "clone_from_clean.wav", language=language)
-        clone_rand = primary.clone_from_file(random_ref_path, scam_text, out_dir / "clone_from_random.wav", language=language)
-        clone_prot = primary.clone_from_file(protected_ref_path, scam_text, out_dir / "clone_from_protected.wav", language=language)
-    else:
-        primary = hub.openvoice
-        primary_label = "OpenVoice Tone Match"
-        raw_base = synthesize_tts_wav(scam_text, out_dir / "base_tts.wav", voice=base_voice, sr=primary.sr)
-
-        def _clone_ov(ref_path: str | Path, tag: str) -> Path:
-            src_wav = (
-                align_base_pitch_to_ref(raw_base, ref_path, out_dir / f"base_f0_{tag}.wav", sr=primary.sr)
-                if auto_pitch
-                else raw_base
-            )
-            return primary.convert(
-                src_wav,
-                primary.extract_raw_se(src_wav),
-                primary.extract_raw_se(ref_path),
-                out_dir / f"clone_from_{tag}.wav",
-                tau=0.12,
-            )
-
-        clone_clean = _clone_ov(clean_ref_path, "clean")
-        clone_rand = _clone_ov(random_ref_path, "random")
-        clone_prot = _clone_ov(protected_ref_path, "protected")
-
-    pr_ref = primary.embed_file(clean_ref_path)
+    pr_ref = cloner.embed_file(clean_ref_path)
     ec_ref = ecapa.embed_file(clean_ref_path)
     wl_ref = wavlm.embed_file(clean_ref_path)
 
     scores = {
-        primary_label: {
-            "clone_clean": _cos(pr_ref, primary.embed_file(clone_clean)),
-            "clone_random": _cos(pr_ref, primary.embed_file(clone_rand)),
-            "clone_protected": _cos(pr_ref, primary.embed_file(clone_prot)),
+        prim_label: {
+            "clone_clean": _cos(pr_ref, cloner.embed_file(clone_clean)),
+            "clone_random": _cos(pr_ref, cloner.embed_file(clone_rand)),
+            "clone_protected": _cos(pr_ref, cloner.embed_file(clone_prot)),
         },
-        "ECAPA-TDNN Biometric": {
+        "ECAPA-TDNN": {
             "clone_clean": _cos(ec_ref, ecapa.embed_file(clone_clean)),
             "clone_random": _cos(ec_ref, ecapa.embed_file(clone_rand)),
             "clone_protected": _cos(ec_ref, ecapa.embed_file(clone_prot)),
         },
-        "Blind WavLM-SV Judge": {
+        "Microsoft WavLM-SV": {
             "clone_clean": _cos(wl_ref, wavlm.embed_file(clone_clean)),
             "clone_random": _cos(wl_ref, wavlm.embed_file(clone_rand)),
             "clone_protected": _cos(wl_ref, wavlm.embed_file(clone_prot)),
         },
     }
 
-    drop_pr = scores[primary_label]["clone_clean"] - scores[primary_label]["clone_protected"]
-    drop_wl = scores["Blind WavLM-SV Judge"]["clone_clean"] - scores["Blind WavLM-SV Judge"]["clone_protected"]
-    if drop_pr >= 0.25 or drop_wl >= 0.20:
-        verdict = "CLONE DEFEATED — Synthesized voice identity shifted away from victim"
-    elif drop_pr >= 0.12 or drop_wl >= 0.10:
-        verdict = "PARTIAL PROTECTION — Noticeable voiceprint degradation (try Strong preset)"
+    def _pct_for(col: str) -> float:
+        w = (
+            0.40 * scores["Microsoft WavLM-SV"][col]
+            + 0.35 * scores["ECAPA-TDNN"][col]
+            + 0.25 * scores[prim_label][col]
+        )
+        return cosine_to_match_pct(w, floor=0.18, ceil=0.76)
+
+    clean_pct = _pct_for("clone_clean")
+    rand_pct = _pct_for("clone_random")
+    prot_pct = _pct_for("clone_protected")
+
+    if clean_pct - prot_pct >= 22.0 or prot_pct < 45.0:
+        verdict = "CLONE BLOCKED — Synthesized voice shifted away from original speaker"
     else:
-        verdict = "LOW SHIFT — Increase protection strength preset"
+        verdict = "PARTIAL DIVERSION — Switch Strength to 'Strong (18.0 dB)' for stronger shift"
 
     return CloneAttackResult(
         engine=engine,
         clone_clean_path=clone_clean,
         clone_random_path=clone_rand,
         clone_protected_path=clone_prot,
+        clean_match_pct=clean_pct,
+        random_match_pct=rand_pct,
+        protected_match_pct=prot_pct,
         scores=scores,
         verdict=verdict,
         elapsed_sec=time.perf_counter() - t0,
@@ -162,52 +157,50 @@ def test_channel_survival(
     out_dir: str | Path,
     engine: str = ENGINES[0],
 ) -> Dict[str, Dict[str, float]]:
-    use_xtts = "XTTS" in engine
     hub = ModelHub.get()
-    ecapa = hub.ecapa
-    if use_xtts:
-        from voiceshield.xtts_engine import get_xtts
-
-        primary = get_xtts()
-        col_name = "XTTS-v2 Sim"
-    else:
-        primary = hub.openvoice
-        col_name = "OpenVoice V2 Sim"
+    ecapa, wavlm = hub.ecapa, hub.wavlm
+    cloner, _ = _get_active_cloner(engine)
 
     out_dir = Path(out_dir) / "channel_tests"
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    pr_ref = primary.embed_file(clean_path)
+    pr_ref = cloner.embed_file(clean_path)
     ec_ref = ecapa.embed_file(clean_path)
+    wl_ref = wavlm.embed_file(clean_path)
 
     channels = {
-        "Uncompressed WAV": Path(protected_path),
-        "MP3 128 kbps (Social Media)": out_dir / "prot_mp3_128k.mp3",
-        "Opus 32 kbps (WhatsApp)": out_dir / "prot_whatsapp.ogg",
-        "Phone Bandpass (300-3400Hz)": out_dir / "prot_phone.wav",
+        "Original Protected WAV": Path(protected_path),
+        "Instagram / YouTube (MP3 128k)": out_dir / "prot_mp3_128k.mp3",
+        "WhatsApp Voice Note (Opus 32k)": out_dir / "prot_whatsapp.ogg",
+        "Phone Call Line (300-3400 Hz)": out_dir / "prot_phone.wav",
     }
 
     subprocess.run(
-        ["ffmpeg", "-y", "-i", str(protected_path), "-b:a", "128k", str(channels["MP3 128 kbps (Social Media)"])],
+        ["ffmpeg", "-y", "-i", str(protected_path), "-b:a", "128k", str(channels["Instagram / YouTube (MP3 128k)"])],
         check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
     subprocess.run(
-        ["ffmpeg", "-y", "-i", str(protected_path), "-c:a", "libopus", "-b:a", "32k", str(channels["Opus 32 kbps (WhatsApp)"])],
+        ["ffmpeg", "-y", "-i", str(protected_path), "-c:a", "libopus", "-b:a", "32k", str(channels["WhatsApp Voice Note (Opus 32k)"])],
         check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
     subprocess.run(
         [
             "ffmpeg", "-y", "-i", str(protected_path),
             "-af", "highpass=f=300,lowpass=f=3400",
-            str(channels["Phone Bandpass (300-3400Hz)"]),
+            str(channels["Phone Call Line (300-3400 Hz)"]),
         ],
         check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
 
     results = {}
     for label, path in channels.items():
+        w = (
+            0.40 * _cos(wl_ref, wavlm.embed_file(path))
+            + 0.35 * _cos(ec_ref, ecapa.embed_file(path))
+            + 0.25 * _cos(pr_ref, cloner.embed_file(path))
+        )
         results[label] = {
-            col_name: _cos(pr_ref, primary.embed_file(path)),
-            "ECAPA-TDNN Sim": _cos(ec_ref, ecapa.embed_file(path)),
+            "Match %": cosine_to_match_pct(w),
+            "ECAPA Sim": _cos(ec_ref, ecapa.embed_file(path)),
         }
     return results

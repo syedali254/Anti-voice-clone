@@ -1,24 +1,27 @@
-torch>=2.5.0
-torchaudio>=2.5.0
-numpy<2.0
-scipy
-soundfile
-librosa
+gradio>=5.0.0
 speechbrain
-huggingface_hub
-transformers
-coqui-tts[codec]==0.28.0
 pystoi
 edge-tts
-pyttsx3
-matplotlib
-gradio>=5.0.0
-eng_to_ipa
+conformer==0.3.2
+diffusers>=0.31.0
+pyloudnorm
+pykakasi
+spacy-pkuseg
+resemble-perth
+s3tokenizer
+onnx
+vocos
+x-transformers
+torchdiffeq
+ema-pytorch
+cached-path
+pydub
+hydra-core
+jieba
+rjieba
 pypinyin
 unidecode
-inflect
-cn2an
-jieba
-langid
-# Install OpenVoice (optional fast mode) without PyAV/Whisper video dependencies:
-# pip install --no-deps git+https://github.com/myshell-ai/OpenVoice.git
+accelerate
+tomli
+# Install Chatterbox & F5-TTS without overwriting system CUDA PyTorch:
+# pip install --no-deps chatterbox-tts f5-tts
