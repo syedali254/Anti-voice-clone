@@ -43,13 +43,34 @@ class F5TTSEngine:
             self.api = F5TTS(model="F5TTS_v1_Base", device=self.device)
             self.cfm = self.api.ema_model
             self._sanitize_inference_tensors(self.cfm)
+            # Private differentiable Vocos MelSpectrogram (matches f5_tts.model.modules.get_vocos_mel_spectrogram
+            # bit-for-bit, completely immune to F5-TTS's global vocos_mel_stft_cache inference_mode pollution!)
+            self.local_mel_stft = torchaudio.transforms.MelSpectrogram(
+                sample_rate=24000,
+                n_fft=1024,
+                win_length=1024,
+                hop_length=256,
+                n_mels=100,
+                power=1,
+                center=True,
+                normalized=False,
+                norm=None,
+            ).to(self.device)
         self.cfm.eval()
         for p in self.cfm.parameters():
             p.requires_grad_(False)
 
     @staticmethod
     def _sanitize_inference_tensors(module: torch.nn.Module) -> None:
-        """Clone any parameters or buffers created inside torch.inference_mode() so autograd never crashes."""
+        """Clone any inference_mode tensors and clear F5-TTS's global module-level mel caches."""
+        try:
+            from f5_tts.model import modules as f5_mods
+
+            f5_mods.vocos_mel_stft_cache.clear()
+            f5_mods.mel_basis_cache.clear()
+            f5_mods.hann_window_cache.clear()
+        except Exception:
+            pass
         with torch.inference_mode(False):
             for m in module.modules():
                 for k, p in list(m._parameters.items()):
@@ -60,9 +81,9 @@ class F5TTSEngine:
                         m._buffers[k] = b.clone()
 
     def mel_cond_diff(self, wav_22k: torch.Tensor, target_frames: Optional[int] = None) -> torch.Tensor:
-        """Differentiable F5-TTS 100-bin Mel conditioning tensor [1, N_frames, 100]."""
+        """Differentiable F5-TTS 100-bin Vocos Mel tensor [1, N_frames, 100] (immune to inference_mode cache)."""
         wav_24k = torchaudio.functional.resample(wav_22k, 22050, 24000)
-        mel = self.cfm.mel_spec(wav_24k).permute(0, 2, 1)  # [1, N, 100]
+        mel = self.local_mel_stft(wav_24k).clamp(min=1e-5).log().permute(0, 2, 1)  # [1, N, 100]
         if target_frames is not None:
             if mel.shape[1] >= target_frames:
                 mel = mel[:, :target_frames, :]
