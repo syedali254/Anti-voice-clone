@@ -1,5 +1,6 @@
 """VoiceShield v3 — Final Sleek Adversarial Voice-Cloning Protection Studio (Chatterbox + F5-TTS GPU Edition)."""
 import argparse
+import inspect
 import os
 import uuid
 from pathlib import Path
@@ -15,7 +16,7 @@ from voiceshield.cloner import (
     run_cloning_attack,
     test_channel_survival,
 )
-from voiceshield.models import synthesize_tts_wav
+from voiceshield.models import load_wav_mono, synthesize_tts_wav
 from voiceshield.shield import ENGINES, PRESETS, protect_audio
 
 ROOT_DIR = Path(__file__).resolve().parent
@@ -49,9 +50,37 @@ def _hw_badge() -> str:
 
 
 def _wav_tuple(path: str | Path):
-    """Return (sr, int16_array) so Gradio 6 over Colab tunnels renders waveforms on the VERY FIRST click."""
+    """Return (sr, int16_array) so Gradio compresses playback to lightweight MP3 (~12x smaller over cloud tunnels)."""
     data, sr = sf.read(str(path), dtype="int16")
     return (int(sr), np.ascontiguousarray(data))
+
+
+def _describe_audio(audio_path) -> str:
+    """Instant server-side confirmation so the user never wonders if an upload succeeded."""
+    if not audio_path:
+        return "*No audio loaded yet — upload an MP3/WAV (6–10s recommended) or record with your mic.*"
+    p = Path(str(audio_path))
+    if not p.exists():
+        return "*Uploading audio...*"
+    size_kb = p.stat().st_size / 1024.0
+    dur = None
+    try:
+        info = sf.info(str(p))
+        dur = float(info.duration)
+    except Exception:
+        try:
+            wav = load_wav_mono(p, target_sr=16000)
+            dur = float(wav.shape[-1]) / 16000.0
+        except Exception:
+            dur = None
+    if dur is not None:
+        tip = (
+            " *(Tip: 6–10s clips upload & process fastest!)*"
+            if dur > 15.0
+            else ""
+        )
+        return f"✅ **Audio Ready:** `{p.name}` (`{dur:.1f}s`, `{size_kb:.0f} KB`) — ready to run!{tip}"
+    return f"✅ **Audio Ready:** `{p.name}` (`{size_kb:.0f} KB`) — ready to run!"
 
 
 def _ensure_sample_wav() -> str:
@@ -120,7 +149,6 @@ def on_protect(audio_path, engine, preset, progress=gr.Progress()):
         str(res.plot_path),
         tech_md,
         state,
-        str(res.clean_path),
     )
 
 
@@ -253,6 +281,9 @@ with gr.Blocks(title="VoiceShield — AI Voice-Cloning Defense Studio") as demo:
                         type="filepath",
                         label="Your Voice Recording (6–10 Seconds Recommended)",
                     )
+                    in_status_md = gr.Markdown(
+                        "*No audio loaded yet — upload an MP3/WAV (6–10s recommended) or record with your mic.*"
+                    )
                     load_demo_btn = gr.Button("Load Sample Voice", variant="secondary", size="sm")
                     preset_dd = gr.Dropdown(
                         choices=list(PRESETS.keys()),
@@ -263,9 +294,9 @@ with gr.Blocks(title="VoiceShield — AI Voice-Cloning Defense Studio") as demo:
 
                 with gr.Column(scale=2):
                     with gr.Row():
-                        out_clean = gr.Audio(label="1. Original Voice", interactive=False)
-                        out_prot = gr.Audio(label="2. VoiceShield Protected (Safe to Share)", interactive=False)
-                        out_rand = gr.Audio(label="3. Same-Volume Random Noise (Control)", interactive=False)
+                        out_clean = gr.Audio(label="1. Original Voice", interactive=False, format="mp3")
+                        out_prot = gr.Audio(label="2. VoiceShield Protected (Safe to Share)", interactive=False, format="mp3")
+                        out_rand = gr.Audio(label="3. Same-Volume Random Noise (Control)", interactive=False, format="mp3")
                     summary_md = gr.Markdown("*Upload or record 6–10s of speech, then click **Protect My Voice**.*")
 
                     with gr.Accordion("📊 Show Frequency Spectrograms & Technical Metrics (Optional)", open=False):
@@ -286,9 +317,9 @@ with gr.Blocks(title="VoiceShield — AI Voice-Cloning Defense Studio") as demo:
             )
 
             with gr.Row():
-                c_clean_aud = gr.Audio(label="1. Clone from Unprotected Original", interactive=False)
-                c_rand_aud = gr.Audio(label="2. Clone from Random Noise (Control)", interactive=False)
-                c_prot_aud = gr.Audio(label="3. Clone from VoiceShield Protected", interactive=False)
+                c_clean_aud = gr.Audio(label="1. Clone from Unprotected Original", interactive=False, format="mp3")
+                c_rand_aud = gr.Audio(label="2. Clone from Random Noise (Control)", interactive=False, format="mp3")
+                c_prot_aud = gr.Audio(label="3. Clone from VoiceShield Protected", interactive=False, format="mp3")
 
             clone_all_btn = gr.Button("🎭 Clone & Compare All 3 Side-by-Side", variant="primary")
             clone_summary_md = gr.Markdown("*Protect a voice clip in Tab 1, type any sentence above, and click **Clone & Compare All 3**.*")
@@ -301,12 +332,15 @@ with gr.Blocks(title="VoiceShield — AI Voice-Cloning Defense Studio") as demo:
                             type="filepath",
                             label="Single Voice File to Clone",
                         )
+                        single_status_md = gr.Markdown(
+                            "*Upload any clip or click a Load button below.*"
+                        )
                         with gr.Row():
                             use_orig_btn = gr.Button("Load Tab 1 Original", size="sm")
                             use_prot_btn = gr.Button("Load Tab 1 Protected", size="sm")
                         single_clone_btn = gr.Button("Clone Single File", variant="secondary")
                     with gr.Column(scale=1):
-                        single_clone_out = gr.Audio(label="Single Cloned Output", interactive=False)
+                        single_clone_out = gr.Audio(label="Single Cloned Output", interactive=False, format="mp3")
                         single_clone_md = gr.Markdown("")
 
             with gr.Accordion("🔬 Show Raw Biometric Verifier Scores & WhatsApp/MP3 Compression Test (Optional)", open=False):
@@ -314,11 +348,13 @@ with gr.Blocks(title="VoiceShield — AI Voice-Cloning Defense Studio") as demo:
                 ch_btn = gr.Button("Run WhatsApp / Instagram / Phone Compression Stress Test", variant="secondary", size="sm")
                 ch_md = gr.Markdown("")
 
+    in_audio.change(fn=_describe_audio, inputs=[in_audio], outputs=[in_status_md])
+    single_ref_audio.change(fn=_describe_audio, inputs=[single_ref_audio], outputs=[single_status_md])
     load_demo_btn.click(fn=lambda: None, outputs=in_audio).then(fn=_ensure_sample_wav, outputs=in_audio)
     protect_btn.click(
         fn=on_protect,
         inputs=[in_audio, engine_dd, preset_dd],
-        outputs=[out_clean, out_prot, out_rand, summary_md, diag_img, tech_table_md, run_state, single_ref_audio],
+        outputs=[out_clean, out_prot, out_rand, summary_md, diag_img, tech_table_md, run_state],
     )
     use_orig_btn.click(fn=lambda: None, outputs=single_ref_audio).then(
         fn=lambda s: _load_from_state(s, "clean"), inputs=[run_state], outputs=single_ref_audio
@@ -342,10 +378,17 @@ with gr.Blocks(title="VoiceShield — AI Voice-Cloning Defense Studio") as demo:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--share", action="store_true", help="Create a public gradio.live link (auto-enabled on Colab)")
+    parser.add_argument("--no-share", action="store_true", help="Disable gradio.live share link (use local/Cloudflare tunnel)")
     parser.add_argument("--port", type=int, default=7860)
     args, _ = parser.parse_known_args()
 
     is_cloud = any(k in os.environ for k in ("COLAB_GPU", "COLAB_RELEASE_TAG", "KAGGLE_KERNEL_RUN_TYPE"))
-    use_share = args.share or is_cloud
-    host = "0.0.0.0" if use_share else "127.0.0.1"
-    demo.launch(server_name=host, server_port=args.port, share=use_share, css=CUSTOM_CSS)
+    use_share = False if args.no_share else (args.share or is_cloud)
+    host = "0.0.0.0" if (use_share or is_cloud) else "127.0.0.1"
+    launch_kwargs = dict(server_name=host, server_port=args.port, share=use_share, css=CUSTOM_CSS)
+    launch_sig = inspect.signature(demo.launch).parameters
+    if "strict_cors" in launch_sig:
+        launch_kwargs["strict_cors"] = False
+    if "ssr_mode" in launch_sig:
+        launch_kwargs["ssr_mode"] = False
+    demo.launch(**launch_kwargs)
