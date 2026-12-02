@@ -47,7 +47,7 @@ class WhisperAlignmentGuard:
         """Return (clean_token_labels [1, L>=1], clean_encoder_pooled [1, 384]) for wav_16k."""
         arr = wav_16k.detach().cpu().squeeze().numpy()
         inp = self.processor(arr, sampling_rate=16000, return_tensors="pt").input_features.to(self.device)
-        pred_ids = self.model.generate(inp, language="en", task="transcribe", max_new_tokens=64)
+        pred_ids = self.model.generate(inp, task="transcribe", max_new_tokens=64)
         labels = pred_ids[:, 1:].contiguous() if pred_ids.shape[1] > 1 else pred_ids.contiguous()
 
         feats, t_frames = self.diff_features(wav_16k.to(self.device))

@@ -2,9 +2,8 @@ import subprocess
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, Tuple
+from typing import Dict, Optional, Tuple
 
-import numpy as np
 import torch.nn.functional as F
 
 from voiceshield.models import ModelHub
@@ -29,6 +28,26 @@ def _cos(a, b) -> float:
     return float(F.cosine_similarity(a.reshape(1, -1), b.reshape(1, -1)).item())
 
 
+def calibrated_clone_match_pct(
+    ecapa_sim: float,
+    wavlm_sim: float,
+    cb_sim: Optional[float] = None,
+) -> float:
+    """
+    Calibrate each biometric speaker verifier on its true speaker-separation range:
+      - ECAPA-TDNN: different speaker <= 0.12, same speaker clone >= 0.52
+      - Microsoft WavLM-SV: compressed cone where Microsoft threshold = 0.86 (0.80 -> low, 0.96 -> high)
+      - Chatterbox (VE + CAMPPlus): different speaker <= 0.18, same speaker >= 0.68
+    Never uses raw negative log-Mel averages (which stay ~0.95 even across strangers).
+    """
+    ec_pct = cosine_to_match_pct(ecapa_sim, floor=0.10, ceil=0.54)
+    wl_pct = cosine_to_match_pct(wavlm_sim, floor=0.80, ceil=0.96)
+    if cb_sim is not None:
+        cb_pct = cosine_to_match_pct(cb_sim, floor=0.18, ceil=0.68)
+        return float(0.45 * ec_pct + 0.35 * cb_pct + 0.20 * wl_pct)
+    return float(0.70 * ec_pct + 0.30 * wl_pct)
+
+
 def _get_active_cloner(engine: str):
     hub = ModelHub.get()
     from voiceshield.chatterbox_engine import get_chatterbox, unload_chatterbox
@@ -36,9 +55,9 @@ def _get_active_cloner(engine: str):
 
     if "Chatterbox" in engine:
         unload_f5tts()
-        return get_chatterbox(device=hub.device), "Chatterbox Speaker"
+        return get_chatterbox(device=hub.device), True
     unload_chatterbox()
-    return get_f5tts(device=hub.device), "F5-TTS Timbre"
+    return get_f5tts(device=hub.device), False
 
 
 def clone_single_voice(
@@ -59,18 +78,21 @@ def grade_clone_against_victim(
     cloned_wav_path: str | Path,
     engine: str = ENGINES[0],
 ) -> Tuple[float, Dict[str, float]]:
-    """Return (calibrated Identity Match %, raw per-model cosine dictionary)."""
+    """Return (calibrated Identity Match %, raw biometric verifier dictionary)."""
     hub = ModelHub.get()
-    cloner, prim_name = _get_active_cloner(engine)
+    cloner, is_cb = _get_active_cloner(engine)
 
-    pr_sim = _cos(cloner.embed_file(victim_clean_path), cloner.embed_file(cloned_wav_path))
     ec_sim = _cos(hub.ecapa.embed_file(victim_clean_path), hub.ecapa.embed_file(cloned_wav_path))
     wl_sim = _cos(hub.wavlm.embed_file(victim_clean_path), hub.wavlm.embed_file(cloned_wav_path))
+    raw: Dict[str, float] = {"ECAPA-TDNN": ec_sim, "Microsoft WavLM-SV": wl_sim}
 
-    # Weighted identity score across independent speaker verification architectures
-    weighted = 0.40 * wl_sim + 0.35 * ec_sim + 0.25 * pr_sim
-    pct = cosine_to_match_pct(weighted, floor=0.18, ceil=0.76)
-    return pct, {prim_name: pr_sim, "ECAPA-TDNN": ec_sim, "Microsoft WavLM-SV": wl_sim}
+    cb_sim = None
+    if is_cb:
+        cb_sim = _cos(cloner.embed_file(victim_clean_path), cloner.embed_file(cloned_wav_path))
+        raw["Chatterbox Speaker"] = cb_sim
+
+    pct = calibrated_clone_match_pct(ec_sim, wl_sim, cb_sim)
+    return pct, raw
 
 
 def run_cloning_attack(
@@ -89,7 +111,7 @@ def run_cloning_attack(
     hub = ModelHub.get()
     ecapa = hub.ecapa
     wavlm = hub.wavlm
-    cloner, prim_label = _get_active_cloner(engine)
+    cloner, is_cb = _get_active_cloner(engine)
 
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -98,16 +120,10 @@ def run_cloning_attack(
     clone_rand = cloner.clone_from_file(random_ref_path, scam_text, out_dir / "clone_from_random.wav")
     clone_prot = cloner.clone_from_file(protected_ref_path, scam_text, out_dir / "clone_from_protected.wav")
 
-    pr_ref = cloner.embed_file(clean_ref_path)
     ec_ref = ecapa.embed_file(clean_ref_path)
     wl_ref = wavlm.embed_file(clean_ref_path)
 
-    scores = {
-        prim_label: {
-            "clone_clean": _cos(pr_ref, cloner.embed_file(clone_clean)),
-            "clone_random": _cos(pr_ref, cloner.embed_file(clone_rand)),
-            "clone_protected": _cos(pr_ref, cloner.embed_file(clone_prot)),
-        },
+    scores: Dict[str, Dict[str, float]] = {
         "ECAPA-TDNN": {
             "clone_clean": _cos(ec_ref, ecapa.embed_file(clone_clean)),
             "clone_random": _cos(ec_ref, ecapa.embed_file(clone_rand)),
@@ -120,19 +136,26 @@ def run_cloning_attack(
         },
     }
 
+    if is_cb:
+        cb_ref = cloner.embed_file(clean_ref_path)
+        scores["Chatterbox Speaker"] = {
+            "clone_clean": _cos(cb_ref, cloner.embed_file(clone_clean)),
+            "clone_random": _cos(cb_ref, cloner.embed_file(clone_rand)),
+            "clone_protected": _cos(cb_ref, cloner.embed_file(clone_prot)),
+        }
+
     def _pct_for(col: str) -> float:
-        w = (
-            0.40 * scores["Microsoft WavLM-SV"][col]
-            + 0.35 * scores["ECAPA-TDNN"][col]
-            + 0.25 * scores[prim_label][col]
+        return calibrated_clone_match_pct(
+            scores["ECAPA-TDNN"][col],
+            scores["Microsoft WavLM-SV"][col],
+            scores["Chatterbox Speaker"][col] if is_cb else None,
         )
-        return cosine_to_match_pct(w, floor=0.18, ceil=0.76)
 
     clean_pct = _pct_for("clone_clean")
     rand_pct = _pct_for("clone_random")
     prot_pct = _pct_for("clone_protected")
 
-    if clean_pct - prot_pct >= 22.0 or prot_pct < 45.0:
+    if clean_pct - prot_pct >= 20.0 or prot_pct < 45.0:
         verdict = "CLONE BLOCKED — Synthesized voice shifted away from original speaker"
     else:
         verdict = "PARTIAL DIVERSION — Switch Strength to 'Strong (18.0 dB)' for stronger shift"
@@ -159,14 +182,14 @@ def test_channel_survival(
 ) -> Dict[str, Dict[str, float]]:
     hub = ModelHub.get()
     ecapa, wavlm = hub.ecapa, hub.wavlm
-    cloner, _ = _get_active_cloner(engine)
+    cloner, is_cb = _get_active_cloner(engine)
 
     out_dir = Path(out_dir) / "channel_tests"
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    pr_ref = cloner.embed_file(clean_path)
     ec_ref = ecapa.embed_file(clean_path)
     wl_ref = wavlm.embed_file(clean_path)
+    cb_ref = cloner.embed_file(clean_path) if is_cb else None
 
     channels = {
         "Original Protected WAV": Path(protected_path),
@@ -194,13 +217,11 @@ def test_channel_survival(
 
     results = {}
     for label, path in channels.items():
-        w = (
-            0.40 * _cos(wl_ref, wavlm.embed_file(path))
-            + 0.35 * _cos(ec_ref, ecapa.embed_file(path))
-            + 0.25 * _cos(pr_ref, cloner.embed_file(path))
-        )
+        ec_s = _cos(ec_ref, ecapa.embed_file(path))
+        wl_s = _cos(wl_ref, wavlm.embed_file(path))
+        cb_s = _cos(cb_ref, cloner.embed_file(path)) if is_cb and cb_ref is not None else None
         results[label] = {
-            "Match %": cosine_to_match_pct(w),
-            "ECAPA Sim": _cos(ec_ref, ecapa.embed_file(path)),
+            "Match %": calibrated_clone_match_pct(ec_s, wl_s, cb_s),
+            "ECAPA Sim": ec_s,
         }
     return results

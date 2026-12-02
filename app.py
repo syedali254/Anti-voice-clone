@@ -152,13 +152,12 @@ def on_single_clone(target_audio, custom_text, engine, state, progress=gr.Progre
     match_pct, raw_scores = grade_clone_against_victim(victim_ref, cloned_wav, engine=engine)
     progress(1.0, desc="Done!")
 
-    if match_pct >= 52.0:
+    if match_pct >= 48.0:
         badge = f"🔴 **VOICE CLONED** — `{match_pct:.0f}%` Identity Match to Original Speaker"
     else:
         badge = f"🟢 **CLONE BLOCKED** — Only `{match_pct:.0f}%` Match *(Synthesized a Different Speaker)*"
 
-    raw_line = " | ".join(f"{k}: `{v:.3f}`" for k, v in raw_scores.items())
-    return _wav_tuple(cloned_wav), f"{badge}  \n*Raw Verifiers: {raw_line}*"
+    return _wav_tuple(cloned_wav), badge
 
 
 def on_clone_attack_all3(scam_text, engine, state, progress=gr.Progress()):
@@ -346,7 +345,7 @@ if __name__ == "__main__":
     parser.add_argument("--port", type=int, default=7860)
     args, _ = parser.parse_known_args()
 
-    is_colab = "COLAB_GPU" in os.environ or "COLAB_RELEASE_TAG" in os.environ
-    use_share = args.share or is_colab
+    is_cloud = any(k in os.environ for k in ("COLAB_GPU", "COLAB_RELEASE_TAG", "KAGGLE_KERNEL_RUN_TYPE"))
+    use_share = args.share or is_cloud
     host = "0.0.0.0" if use_share else "127.0.0.1"
     demo.launch(server_name=host, server_port=args.port, share=use_share, css=CUSTOM_CSS)

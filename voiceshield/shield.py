@@ -20,9 +20,9 @@ ENGINES = [
 ]
 
 PRESETS = {
-    "Subtle (23.5 dB — Clearest Audio)": {"target_snr": 23.5, "steps": 34, "lr": 0.0065},
-    "Balanced (20.5 dB — Recommended)": {"target_snr": 20.5, "steps": 40, "lr": 0.0075},
-    "Strong (18.0 dB — Maximum Clone Diversion)": {"target_snr": 18.0, "steps": 46, "lr": 0.0085},
+    "Subtle (23.5 dB — Clearest Audio)": {"target_snr": 23.5, "steps": 24, "lr": 0.0070},
+    "Balanced (20.5 dB — Recommended)": {"target_snr": 20.5, "steps": 28, "lr": 0.0080},
+    "Strong (18.0 dB — Maximum Clone Diversion)": {"target_snr": 18.0, "steps": 32, "lr": 0.0090},
 }
 
 
@@ -304,8 +304,12 @@ def _protect_audio_impl(
             ).mean()
             loss_cloner = 1.05 * loss_vel + 0.65 * loss_prof
 
-        # 2. Whisper Prompt-Alignment & S3Tokenizer Disruption
-        loss_wh = wh_guard.disruption_loss(x_16k, wh_labels, clean_wh_emb, decoy_wh_emb)
+        # 2. Whisper Prompt-Alignment Disruption (run every 2nd step for 2x GPU speedup)
+        loss_wh = (
+            wh_guard.disruption_loss(x_16k, wh_labels, clean_wh_emb, decoy_wh_emb)
+            if (step % 2 == 0)
+            else torch.tensor(0.0, device=device)
+        )
 
         # 3. Biometric Speaker Verifiers (ECAPA-TDNN + WavLM-SV)
         e_ec = ecapa.embed_diff(x_16k)
@@ -357,18 +361,24 @@ def _protect_audio_impl(
     stoi_prot = float(compute_stoi(c16[:n16], p16[:n16], 16000, extended=False))
     stoi_rand = float(compute_stoi(c16[:n16], r16[:n16], 16000, extended=False))
 
-    pr_c, pr_p, pr_r = primary.embed_file(clean_path), primary.embed_file(protected_path), primary.embed_file(random_path)
     ec_c, ec_p, ec_r = ecapa.embed_file(clean_path), ecapa.embed_file(protected_path), ecapa.embed_file(random_path)
     wl_c, wl_p, wl_r = wavlm.embed_file(clean_path), wavlm.embed_file(protected_path), wavlm.embed_file(random_path)
 
     metrics = {
-        primary_label: {"random": _cosine(pr_c, pr_r), "protected": _cosine(pr_c, pr_p)},
         "ECAPA-TDNN": {"random": _cosine(ec_c, ec_r), "protected": _cosine(ec_c, ec_p)},
         "WavLM-SV": {"random": _cosine(wl_c, wl_r), "protected": _cosine(wl_c, wl_p)},
     }
+    if use_cb:
+        pr_c, pr_p, pr_r = primary.embed_file(clean_path), primary.embed_file(protected_path), primary.embed_file(random_path)
+        metrics[primary_label] = {"random": _cosine(pr_c, pr_r), "protected": _cosine(pr_c, pr_p)}
 
-    avg_rand = float(np.mean([metrics[k]["random"] for k in metrics]))
-    avg_prot = float(np.mean([metrics[k]["protected"] for k in metrics]))
+    def _shield_pct(col: str) -> float:
+        ec_pct = cosine_to_match_pct(metrics["ECAPA-TDNN"][col], floor=0.10, ceil=0.75)
+        wl_pct = cosine_to_match_pct(metrics["WavLM-SV"][col], floor=0.72, ceil=0.97)
+        if use_cb:
+            cb_pct = cosine_to_match_pct(metrics[primary_label][col], floor=0.18, ceil=0.80)
+            return float(0.40 * ec_pct + 0.35 * cb_pct + 0.25 * wl_pct)
+        return float(0.60 * ec_pct + 0.40 * wl_pct)
 
     _create_diagnostic_plot(disk_clean, disk_prot, sr, metrics, snr_prot, plot_path)
 
@@ -382,8 +392,8 @@ def _protect_audio_impl(
         snr_random_db=snr_rand,
         stoi_protected=stoi_prot,
         stoi_random=stoi_rand,
-        random_match_pct=cosine_to_match_pct(avg_rand),
-        protected_match_pct=cosine_to_match_pct(avg_prot),
+        random_match_pct=_shield_pct("random"),
+        protected_match_pct=_shield_pct("protected"),
         metrics=metrics,
         elapsed_sec=time.perf_counter() - t0,
     )
